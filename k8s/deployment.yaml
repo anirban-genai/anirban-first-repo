@@ -24,4 +24,4 @@ spec:
             - name: FIB_DEFAULT_N
               value: "10"
             - name: API_SECRET_KEY
-              value: "super-secret-value-123"
+              value: "super-secret-value-123" 
