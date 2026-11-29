@@ -1,0 +1,120 @@
+# Runs the k8s-pr-review deterministic checks after the "CI" workflow finishes on a PR.
+#
+# Safety model:
+#   - Triggered by workflow_run, so it runs with this repo's token but NEVER checks out
+#     or executes PR code. The review scripts come from the default branch; the PR's
+#     YAML is downloaded as plain data and only parsed (yaml.safe_load), never run.
+#   - No AI step and no API keys. Verdict logic is deterministic (post_review.py):
+#     hard_checks.py + kube-linter (pinned version, checksum-verified) → BLOCK / HUMAN-REVIEW / PASS.
+#   - The bot labels, comments, and requests changes. It never approves.
+#
+# NOTE: GitHub only fires workflow_run from workflow files on the DEFAULT branch (main).
+# This file and .k8s-review/ must be merged to main before it will trigger.
+name: k8s-pr-review
+
+on:
+  workflow_run:
+    workflows: ["CI"]            # must match `name:` in ci.yml exactly
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write           # comment, label, request-changes
+  issues: write                  # create the labels
+
+concurrency:
+  group: k8s-pr-review-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # Only PR runs (ci.yml also runs on push), and only once CI has passed.
+    if: >
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Check out review scripts (default branch, not the PR)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .k8s-review
+          persist-credentials: false
+
+      - name: Find the PR for this CI run
+        id: pr
+        run: |
+          # pull_requests[] is filled for same-repo PRs; fall back to a SHA lookup.
+          n='${{ github.event.workflow_run.pull_requests[0].number }}'
+          if [ -z "$n" ]; then
+            n=$(gh api --method GET "repos/$GH_REPO/commits/$HEAD_SHA/pulls" --jq '.[0].number // empty')
+          fi
+          if [ -z "$n" ]; then echo "No PR found for $HEAD_SHA; nothing to review."; exit 0; fi
+          echo "number=$n" >> "$GITHUB_OUTPUT"
+          echo "Reviewing PR #$n at $HEAD_SHA"
+
+      - name: Download changed YAML from the PR (as data only)
+        if: steps.pr.outputs.number
+        run: |
+          mkdir -p pr-files
+          gh api --method GET --paginate "repos/$GH_REPO/pulls/${{ steps.pr.outputs.number }}/files" \
+            --jq '.[] | select(.status != "removed") | .filename' > changed-files.txt
+          echo "Changed files:"; cat changed-files.txt
+          grep -E '\.ya?ml$' changed-files.txt | grep -v '^\.github/' > changed-yaml.txt || true
+          while IFS= read -r f; do
+            # Reject path traversal before writing anything.
+            case "$f" in /*|*..*) echo "skip suspicious path: $f"; continue;; esac
+            mkdir -p "pr-files/$(dirname "$f")"
+            gh api --method GET "repos/$GH_REPO/contents/$f?ref=$HEAD_SHA" \
+              -H "Accept: application/vnd.github.raw" > "pr-files/$f"
+          done < changed-yaml.txt
+
+      - uses: actions/setup-python@v5
+        if: steps.pr.outputs.number
+        with:
+          python-version: "3.12"
+
+      - name: Run deterministic K8s checks
+        if: steps.pr.outputs.number
+        run: |
+          pip install --quiet pyyaml
+          python -I .k8s-review/hard_checks.py pr-files --json > findings.json
+          python -c "import json;d=json.load(open('findings.json'));print(d['files_scanned'],'file(s),',len(d['findings']),'finding(s)')"
+
+      - name: Install kube-linter (pinned + checksum-verified)
+        if: steps.pr.outputs.number
+        env:
+          KL_VERSION: v0.8.3
+          KL_SHA256: 618d299a3e2839c8ca9d86fce0db617be0fba41f0fecbbbfb7fbf1c04299fae1   # kube-linter-linux
+        run: |
+          curl -fsSL -o kube-linter "https://github.com/stackrox/kube-linter/releases/download/${KL_VERSION}/kube-linter-linux"
+          echo "${KL_SHA256}  kube-linter" | sha256sum -c -
+          chmod +x kube-linter && ./kube-linter version
+
+      - name: Run kube-linter
+        if: steps.pr.outputs.number
+        run: |
+          # Exit code 1 just means "found lint errors" — the verdict step decides what blocks.
+          # Any other failure leaves kube-linter.json missing/empty, which post_review.py
+          # turns into HUMAN-REVIEW instead of a silent pass.
+          if [ -s changed-yaml.txt ]; then
+            ./kube-linter lint pr-files --format json > kube-linter.json || [ $? -eq 1 ]
+          else
+            echo '{"Reports":[]}' > kube-linter.json
+          fi
+          python -c "import json;print(len(json.load(open('kube-linter.json')).get('Reports') or []),'kube-linter report(s)')"
+
+      - name: Post verdict to the PR
+        if: steps.pr.outputs.number
+        id: verdict
+        env:
+          PR_ROOT: pr-files
+        run: python -I .k8s-review/post_review.py findings.json changed-files.txt "${{ steps.pr.outputs.number }}" --kube-linter kube-linter.json
+
+      - name: Job summary
+        if: always() && steps.pr.outputs.number
+        run: cat summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
