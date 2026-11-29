@@ -15,13 +15,45 @@ spec:
       labels:
         app: hello-world-test
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: hello-world-test
-          image: hello_world_test:latest
+          image: hello_world_test:1.0.0
           ports:
-            - containerPort: 5000
+            - name: http
+              containerPort: 5000
           env:
             - name: FIB_DEFAULT_N
               value: "10"
             - name: API_SECRET_KEY
-              value: "super-secret-value-123" 
+              valueFrom:
+                secretKeyRef:
+                  name: hello-world-test-secrets
+                  key: api-secret-key
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
