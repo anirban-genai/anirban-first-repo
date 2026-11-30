@@ -6,11 +6,13 @@ Reads findings JSON, decides BLOCK / HUMAN-REVIEW / PASS, writes summary.md,
 and (unless --dry-run) posts it to the PR.
 
 Usage:
-  post_review.py <findings.json> <changed-files.txt> <pr-number> [--kube-linter <kl.json>] [--dry-run]
+  post_review.py <findings.json> <changed-files.txt> <pr-number>
+                 [--kube-linter <kl.json>]
+                 [--kyverno <report.yaml> --kyverno-policies <N>] [--dry-run]
 
-kube-linter output (optional) is merged into the findings: each check maps to a
-tier below. If kube-linter was requested but its output is missing or unparsable,
-the verdict is forced to HUMAN-REVIEW rather than silently passing.
+Each optional tool's output is merged into the findings, with every check mapped
+to a tier. If a tool was requested but its output is missing, unparsable, or shows
+the tool didn't really run, the verdict is forced to HUMAN-REVIEW, never PASS.
 
 Env: GH_REPO (owner/repo), GH_TOKEN (for gh). Both set by the workflow.
 """
@@ -112,13 +114,15 @@ def load_kube_linter(path, pr_root):
     return out, None
 
 
-def merge(hard, kl):
-    """Drop kube-linter rows that repeat a hard_checks rule on the same file."""
+def merge(hard, extra):
+    """Drop tool rows that repeat a hard_checks rule on the same file.
+    hard_checks is the reference: its rows carry a precise path hint and
+    checklist ref, so it wins over the same finding from any other tool."""
     seen = {(f["file"], f["rule"]) for f in hard}
-    kept = [f for f in kl if not (f["_dup_of"] and (f["file"], f["_dup_of"]) in seen)]
+    kept = [f for f in extra if not (f["_dup_of"] and (f["file"], f["_dup_of"]) in seen)]
     for f in kept:
         f.pop("_dup_of", None)
-    return hard + kept, len(kl) - len(kept)
+    return hard + kept, len(extra) - len(kept)
 
 LABELS = {
     "BLOCK": ("k8s-review: changes-needed", "d73a4a", "MUST-FIX findings present"),
@@ -159,7 +163,7 @@ def render(verdict, findings, reasons, files_scanned, changed, checked="hard_che
         "",
         f"Files changed: {len(changed)} | YAML scanned: {files_scanned} | "
         f"Checked: {checked} | Not run: AI judgment pass{', ' + not_run if not_run else ''}"
-        + (f" | {deduped} kube-linter duplicate(s) merged" if deduped else ""),
+        + (f" | {deduped} duplicate(s) merged across tools" if deduped else ""),
         "",
     ]
     if findings:
@@ -167,7 +171,7 @@ def render(verdict, findings, reasons, files_scanned, changed, checked="hard_che
         for i, f in enumerate(findings, 1):
             t, b = tier.get(f["severity"], ("GOOD", "No"))
             ref = f["checklist_ref"]
-            ref = ref if ref == "kube-linter" else f"§{ref}"
+            ref = ref if ref in ("kube-linter", "kyverno") else f"§{ref}"
             lines.append(f"| {i} | `{cell(f['file'])}` | {cell(f['message'])} | {t} | {b} | {ref} |")
     else:
         lines.append("No findings.")
@@ -213,11 +217,15 @@ def main():
     argv = sys.argv[1:]
     dry = "--dry-run" in argv
     argv = [a for a in argv if a != "--dry-run"]
-    kl_path = None
-    if "--kube-linter" in argv:
-        i = argv.index("--kube-linter")
-        kl_path = argv[i + 1] if i + 1 < len(argv) else ""
+    def take(flag):
+        if flag not in argv:
+            return None
+        i = argv.index(flag)
+        val = argv[i + 1] if i + 1 < len(argv) else ""
         del argv[i:i + 2]
+        return val
+    kl_path, ky_path = take("--kube-linter"), take("--kyverno")
+    ky_expected = int(take("--kyverno-policies") or 0)
     args = argv
     if len(args) != 3:
         print(__doc__, file=sys.stderr)
@@ -225,15 +233,34 @@ def main():
     findings_path, changed_path, pr = args
     data = json.loads(Path(findings_path).read_text())
     changed = [l.strip() for l in Path(changed_path).read_text().splitlines() if l.strip()]
-    findings, checked, not_run, deduped, tool_error = data["findings"], "hard_checks.py", "kube-linter", 0, None
-    if kl_path is not None:
-        kl, tool_error = load_kube_linter(kl_path, os.environ.get("PR_ROOT", "pr-files"))
-        if tool_error is None:
-            findings, deduped = merge(findings, kl)
-            checked, not_run = "hard_checks.py, kube-linter", ""
+    # -I (isolated mode) drops the script's own dir from sys.path, so add it explicitly.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from scan_tools import load_kyverno
+
+    pr_root = os.environ.get("PR_ROOT", "pr-files")
+    yaml_files = [str(p) for p in Path(pr_root).rglob("*") if p.suffix in (".yaml", ".yml")]
+    tools = [
+        ("kube-linter", kl_path, lambda p: load_kube_linter(p, pr_root)),
+        ("kyverno", ky_path, lambda p: load_kyverno(p, pr_root, ky_expected, yaml_files)),
+    ]
+    findings, deduped, ran, skipped, tool_errors = data["findings"], 0, ["hard_checks.py"], [], []
+    for name, path, loader in tools:
+        if path is None:
+            skipped.append(name)
+            continue
+        extra, err = loader(path)
+        if err:
+            tool_errors.append(err)
+            skipped.append(name)
+            continue
+        findings, n = merge(findings, extra)
+        deduped += n
+        ran.append(name)
+    checked, not_run = ", ".join(ran), ", ".join(skipped)
+
     verdict, must, reasons = decide(findings, changed)
-    if tool_error:
-        reasons.append(tool_error)
+    if tool_errors:
+        reasons.extend(tool_errors)
         if verdict == "PASS":
             verdict = "HUMAN-REVIEW"  # never pass on a check that didn't run
 

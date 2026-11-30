@@ -5,7 +5,8 @@
 #     or executes PR code. The review scripts come from the default branch; the PR's
 #     YAML is downloaded as plain data and only parsed (yaml.safe_load), never run.
 #   - No AI step and no API keys. Verdict logic is deterministic (post_review.py):
-#     hard_checks.py + kube-linter (pinned version, checksum-verified) → BLOCK / HUMAN-REVIEW / PASS.
+#     hard_checks.py + kube-linter + Kyverno (each pinned, checksum-verified)
+#     → BLOCK / HUMAN-REVIEW / PASS.
 #   - The bot labels, comments, and requests changes. It never approves.
 #
 # NOTE: GitHub only fires workflow_run from workflow files on the DEFAULT branch (main).
@@ -108,12 +109,47 @@ jobs:
           fi
           python -c "import json;print(len(json.load(open('kube-linter.json')).get('Reports') or []),'kube-linter report(s)')"
 
+      - name: Install Kyverno CLI (pinned + checksum-verified)
+        if: steps.pr.outputs.number
+        env:
+          KY_VERSION: v1.20.0
+          KY_SHA256: 06b8f3ca7b5626473be8fb4d343ad54ab84e317142766f72420e7d44b80942e2   # kyverno-cli_v1.20.0_linux_x86_64.tar.gz
+        run: |
+          curl -fsSL -o kyverno.tgz "https://github.com/kyverno/kyverno/releases/download/${KY_VERSION}/kyverno-cli_${KY_VERSION}_linux_x86_64.tar.gz"
+          echo "${KY_SHA256}  kyverno.tgz" | sha256sum -c -
+          mkdir -p ky-bin && tar -xzf kyverno.tgz -C ky-bin kyverno && ./ky-bin/kyverno version
+
+      - name: Run Kyverno (Pod Security Standards, vendored policies)
+        if: steps.pr.outputs.number
+        id: kyverno
+        run: |
+          # Policies are vendored in .k8s-review/kyverno-policies (see SOURCE.md), so the
+          # policy set is fixed by this repo, not downloaded at run time. Kyverno exits 1
+          # on policy failures; the verdict step decides what blocks. The policy count is
+          # passed through so a partial load is treated as "didn't run", not as a pass.
+          n=$(ls .k8s-review/kyverno-policies/*.yaml | wc -l)
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+          # Pass each file explicitly: kyverno does not recurse into sub-directories, so
+          # `--resource pr-files` would silently match nothing when YAML sits in pr-files/k8s/.
+          # With no matching workloads kyverno prints no report at all; post_review.py
+          # accepts that only when the PR genuinely has no pod workloads.
+          if [ -s changed-yaml.txt ]; then
+            args=(); while IFS= read -r f; do args+=(--resource "pr-files/$f"); done < changed-yaml.txt
+            ./ky-bin/kyverno apply .k8s-review/kyverno-policies "${args[@]}" --policy-report > kyverno-report.yaml || true
+          else
+            : > kyverno-report.yaml
+          fi
+          grep -A6 '^summary:' kyverno-report.yaml || echo "no kyverno report (no matching workloads, or kyverno failed)"
+
       - name: Post verdict to the PR
         if: steps.pr.outputs.number
         id: verdict
         env:
           PR_ROOT: pr-files
-        run: python -I .k8s-review/post_review.py findings.json changed-files.txt "${{ steps.pr.outputs.number }}" --kube-linter kube-linter.json
+        run: >-
+          python -I .k8s-review/post_review.py findings.json changed-files.txt "${{ steps.pr.outputs.number }}"
+          --kube-linter kube-linter.json
+          --kyverno kyverno-report.yaml --kyverno-policies "${{ steps.kyverno.outputs.count }}"
 
       - name: Job summary
         if: always() && steps.pr.outputs.number
