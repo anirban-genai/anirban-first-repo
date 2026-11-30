@@ -56,4 +56,4 @@ spec:
               path: /health
               port: http
             periodSeconds: 20
-            failureThreshold: 3
+            failureThreshold: 3 
