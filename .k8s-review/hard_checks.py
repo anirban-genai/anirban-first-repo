@@ -469,7 +469,7 @@ def check_rbac(obj, f):
             if not isinstance(subj, dict):
                 continue
             sname = subj.get("name", "")
-            if sname in ("system:authenticated", "system:unauthenticated", "system:masters"):
+            if sname in ("system:authenticated", "system:unauthenticated", "system:anonymous", "system:masters"):
                 add("broad-binding", "MUST", f,
                     f"{kind}/{name}: bound to '{sname}' — grants the role to everyone in that group",
                     "2.3", hint=f"subjects[{i}].name")
